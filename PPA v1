@@ -1,0 +1,994 @@
+import pandas as pd
+import numpy as np
+import numpy_financial as nf
+import os
+from scipy.optimize import minimize
+
+# ---- INPUT VARIABLES ----
+Term = 35
+
+SizeWdc = 300.0
+ProdFactor = 1.250
+degradation = 0.005
+kWhrate = 90.000
+SrecPrice = 0
+SrecDiscount = 0.85
+Escalator = 0.045
+OM = 30
+OMesc = .02
+Insurancecost = 1.5
+Insurance_y1 = Insurancecost * SizeWdc * 1000
+Liability_v = 4000
+Property_v = 4000
+Liability_esc = .02
+Property_esc = .02
+Lease_Expense = 0
+Lease_Escalator = .02
+Y1_incentives = 0
+NPV_Dis = .05
+
+# Key Variables (initial guess)
+Portafolio_price = 0.5
+Gross_premium = 0.5
+GDF_cost = 1.7
+
+# Financing
+IO = 6
+Financing_yr = 5
+Loan_rate = .0469
+
+# Taxes
+ST_tax = .1430
+Fd_tax = .37
+ITC = .4
+
+
+# ---------------------------------------------------------
+# ------------- MODEL FUNCTION (unchanged) ----------------
+# ---------------------------------------------------------
+
+def run_model(portafolio_price, gross_premium, write_excel=False):
+
+    Term_loc = Term
+    SizeWdc_loc = SizeWdc
+    ProdFactor_loc = ProdFactor
+    degradation_loc = degradation
+    kWhrate_loc = kWhrate
+    SrecPrice_loc = SrecPrice
+    SrecDiscount_loc = SrecDiscount
+    Escalator_loc = Escalator
+    OM_loc = OM
+    OMesc_loc = OMesc
+    Insurancecost_loc = Insurancecost
+    Insurance_y1_loc = Insurance_y1
+    Liability_v_loc = Liability_v
+    Property_v_loc = Property_v
+    Liability_esc_loc = Liability_esc
+    Property_esc_loc = Property_esc
+    Lease_Expense_loc = Lease_Expense
+    Lease_Escalator_loc = Lease_Escalator
+    Y1_incentives_loc = Y1_incentives
+    NPV_Dis_loc = NPV_Dis
+
+    IO_loc = IO
+    Financing_yr_loc = Financing_yr
+    Loan_rate_loc = Loan_rate
+
+    ST_tax_loc = ST_tax
+    Fd_tax_loc = Fd_tax
+    ITC_loc = ITC
+
+    # ---- BUILD 35-YEAR TABLE ----
+    years = list(range(1, Term_loc + 1))
+    production_year1 = SizeWdc_loc * ProdFactor_loc
+
+    degraded_production = [
+        production_year1 * (1 - degradation_loc) ** (year - 1)
+        for year in years
+    ]
+
+    real_rate = [
+        kWhrate_loc * (1 + Escalator_loc) ** (year - 1)
+        for year in years
+    ]
+
+    revenue = [degraded_production[i] * real_rate[i] for i in range(Term_loc)]
+
+    SRECS = [
+        degraded_production[i] * SrecPrice_loc * SrecDiscount_loc
+        for i in range(Term_loc)
+    ]
+
+    Gross_revenue = [revenue[i] + SRECS[i] for i in range(Term_loc)]
+
+    OM_expense = [
+        OM_loc * ((1 + OMesc_loc) ** (i)) * SizeWdc_loc
+        for i in range(Term_loc)
+    ]
+
+    # ------------------ INSURANCE ------------------
+    Insurance_val = []
+    for i, year in enumerate(years):
+        if year == 1:
+            Insurance_val.append(Insurance_y1_loc)
+        else:
+            age = year - 1
+            v = ((Term_loc + 10 - age) / (Term_loc + 10)) * Insurance_y1_loc
+            Insurance_val.append(v)
+
+    Property_list = [
+        Property_v_loc * ((1 + Property_esc_loc) ** (i))
+        for i in range(Term_loc)
+    ]
+
+    Liability_list = [
+        Liability_v_loc * ((1 + Liability_esc_loc) ** (i))
+        for i in range(Term_loc)
+    ]
+
+    Insurance = [
+        (Property_list[i] / 1_000_000 * Insurance_val[i]) +
+        (Liability_list[i] / 1_000_000 * Gross_revenue[i])
+        for i in range(Term_loc)
+    ]
+
+    Lease_cost = [
+        Lease_Expense_loc * ((1 + Lease_Escalator_loc) ** (i))
+        for i in range(Term_loc)
+    ]
+
+    Incentives = [Y1_incentives_loc] + [0]*(Term_loc-1)
+
+    Operating_costs = [
+        Incentives[i] + Lease_cost[i] + Insurance[i] + OM_expense[i]
+        for i in range(Term_loc)
+    ]
+
+    EBITDA = [
+        Gross_revenue[i] - Operating_costs[i]
+        for i in range(Term_loc)
+    ]
+
+    df_main = pd.DataFrame({
+        "Years": years,
+        "Real Production": degraded_production,
+        "Real Rate": real_rate,
+        "Revenue": revenue,
+        "SRECS": SRECS,
+        "Gross Revenue": Gross_revenue,
+        "O&M": OM_expense,
+        "Insured value": Insurance_val,
+        "Insurance cost": Insurance,
+        "Lease": Lease_cost,
+        "Operating Costs": Operating_costs,
+        "EBITDA": EBITDA
+    })
+
+    # ------------------ DEBT SERVICE ------------------
+    PPP = portafolio_price * 1000 * SizeWdc_loc
+    PCashPayment = (GDF_cost + gross_premium) * 1000 * SizeWdc_loc
+    Financing_amt = PPP - PCashPayment
+
+    begin_bal = []
+    interest = []
+    principal = []
+    payment = []
+    end_bal = []
+
+    balance = Financing_amt
+    io_end_year = Financing_yr_loc + IO_loc - 1
+
+    for yr in years:
+        begin_bal.append(balance)
+
+        if yr < Financing_yr_loc:
+            i = balance * Loan_rate_loc
+            interest.append(i)
+            principal.append(0)
+            payment.append(0)
+            balance += i
+            end_bal.append(balance)
+
+        elif Financing_yr_loc <= yr <= io_end_year:
+            i = balance * Loan_rate_loc
+            interest.append(i)
+            principal.append(0)
+            payment.append(i)
+            end_bal.append(balance)
+
+        else:
+            i = balance * Loan_rate_loc
+            remaining = Term_loc - yr + 1
+            pay = -nf.pmt(Loan_rate_loc, remaining, balance)
+            p = pay - i
+            interest.append(i)
+            principal.append(p)
+            payment.append(pay)
+            balance -= p
+            end_bal.append(balance)
+
+    amort_df = pd.DataFrame({
+        "Years": years,
+        "Beginning Balance": begin_bal,
+        "Payment": payment,
+        "Interest": interest,
+        "Principal": principal,
+        "Ending Balance": end_bal
+    })
+
+    df_combined = pd.merge(df_main, amort_df, on="Years")
+    df_transposed = df_combined.set_index("Years").T
+    df_transposed.columns = [f"Year {y}" for y in df_transposed.columns]
+
+    # ------------------ EBTD & Net Cash Flow ------------------
+    df_combined['EBTD'] = df_combined['EBITDA'] - df_combined['Payment'] + df_combined['Principal']
+    df_combined['Taxed_EBTD'] = df_combined['EBTD'] * -(ST_tax_loc + Fd_tax_loc)
+    df_combined['Net_Cash_Flow'] = df_combined['EBTD'] - df_combined['Principal']
+
+    # ------------------ DEPRECIATION ------------------
+    Dep_basis_Fed = PPP * (1-(ITC_loc/2))
+    Dep_basis_State = PPP
+
+    df_combined['Fed Schedule'] = 0.0
+    df_combined.loc[0:0, 'Fed Schedule'] = [1]
+
+    df_combined['State Schedule'] = 0.0
+    df_combined.loc[0:5, 'State Schedule'] = [0.2,0.32,0.192,0.1152,0.1152,0.0576]
+
+    df_combined['State Depreciation'] = df_combined['State Schedule'] * Dep_basis_State
+    df_combined['Federal Depreciation'] = df_combined['Fed Schedule'] * Dep_basis_Fed
+
+    # ------------------ NPV ------------------
+    df_combined['Net Income'] = df_combined['EBITDA'] *(1 - ST_tax_loc - Fd_tax_loc)
+    cash_flows = df_combined['Net Income'].values
+
+    discounted = [cf / (1 + NPV_Dis_loc)**(i+1) for i, cf in enumerate(cash_flows)]
+    manual_npv = sum(discounted)
+
+    NPVwatt = manual_npv/1000/SizeWdc_loc
+
+    ITCfmv = 0.0
+    Dep = 0.0
+    for _ in range(100000):
+        ITCfmv_new = (NPVwatt + ITCfmv + Dep) * ITC_loc
+        Dep_new = ((NPVwatt + ITCfmv + Dep) * Fd_tax_loc * (1 - ITC_loc/2)) + ((NPVwatt + ITCfmv + Dep) * ST_tax_loc)
+
+        if abs(ITCfmv_new - ITCfmv) < 1e-6 and abs(Dep_new - Dep) < 1e-6:
+            ITCfmv = ITCfmv_new
+            Dep = Dep_new
+            break
+
+        ITCfmv = ITCfmv_new
+        Dep = Dep_new
+
+    FMV = ITCfmv + Dep + NPVwatt
+
+    # ------------------ PROFITABILITY ------------------
+    Advisor50 = .1
+    Advisor40 = .08
+    Advisor30 = .06
+
+    Escrow_cost = 1000
+
+    Advisorpp = Advisor40 if ITC_loc == .4 else (Advisor50 if ITC_loc == .5 else Advisor30)
+
+    Advisorcommision = PCashPayment * Advisorpp
+
+    Cash_payed = GDF_cost * 1000* SizeWdc_loc
+    Sales_commission = Cash_payed * .04
+
+    Y1_Benefit = PCashPayment - Escrow_cost - Advisorcommision - Sales_commission - Cash_payed
+
+    if PCashPayment != 0:
+        GDF_Profit = Y1_Benefit / PCashPayment
+    else:
+        GDF_Profit = -9999.0
+
+    # ------------------ ROI ------------------
+    Federal_dep_benefit = Dep_basis_Fed * Fd_tax_loc
+    Accrued_ammort_Fed = df_combined["Interest"].head(Financing_yr_loc - 1).sum() * Fd_tax_loc
+    Accrued_ammort_ST = df_combined["Interest"].head(Financing_yr_loc - 1).sum() * ST_tax_loc
+
+    ITC_Bennefit = ITC_loc * PPP
+
+    Federal_Tax_Bennefit = ITC_Bennefit + Accrued_ammort_Fed + Federal_dep_benefit
+
+    Cashflow_bennefit_6y = df_combined["Net_Cash_Flow"].head(6).sum()
+    Cashflow_bennefit_full = df_combined["Net_Cash_Flow"].sum()
+
+    State_Tax_Bennefit = (Dep_basis_State * ST_tax_loc) + Accrued_ammort_ST
+
+    Total_Bennefit_6y = State_Tax_Bennefit + Federal_Tax_Bennefit + Cashflow_bennefit_6y
+    Total_Bennefit_Full = State_Tax_Bennefit + Federal_Tax_Bennefit + Cashflow_bennefit_full
+
+    if PCashPayment != 0:
+        ROI_6y = Total_Bennefit_6y / PCashPayment
+        ROI_Full = Total_Bennefit_Full / PCashPayment
+    else:
+        ROI_6y = -9999.0
+        ROI_Full = -9999.0
+
+    return {
+        "GDF_Profit": GDF_Profit,
+        "ROI_6y": ROI_6y,
+        "ROI_Full": ROI_Full,
+        "Net_Cash_Flow": df_combined["Net_Cash_Flow"].copy(),
+        "df_combined": df_combined.copy(),
+        "df_transposed": df_transposed.copy(),
+        "PCashPayment": PCashPayment,
+        "PPP": PPP
+    }
+
+# =======================
+# ====  CELL 2  =========
+# =======================
+
+bounds = [(0.1, 10.0), (0.1, 10.0)]
+x0 = [1.5, 2.0]
+
+def objective(x):
+    price, premium = float(x[0]), float(x[1])
+    try:
+        res = run_model(price, premium)
+        profit = res["GDF_Profit"]
+        if not np.isfinite(profit):
+            return 1e9
+        return -profit
+    except:
+        return 1e9
+
+def cons_roi6(x):
+    try:
+        res = run_model(float(x[0]), float(x[1]))
+        return res["ROI_6y"] - 1.45 + 1e-6
+    except:
+        return -1e9
+
+def cons_roifull(x):
+    try:
+        res = run_model(float(x[0]), float(x[1]))
+        return res["ROI_Full"] - 2.00 + 1e-6
+    except:
+        return -1e9
+
+def cons_cashflow_min(x):
+    try:
+        res = run_model(float(x[0]), float(x[1]))
+        min_cf = float(res["Net_Cash_Flow"].min())
+        if not np.isfinite(min_cf):
+            return -1e9
+        return min_cf + 1e-6
+    except:
+        return -1e9
+
+constraints = [
+    {"type": "ineq", "fun": cons_roi6},
+    {"type": "ineq", "fun": cons_roifull},
+    {"type": "ineq", "fun": cons_cashflow_min}
+]
+
+print("Starting optimization...")
+
+result = minimize(
+    objective,
+    x0,
+    method="SLSQP",
+    bounds=bounds,
+    constraints=constraints,
+    options={
+        "maxiter": 500,
+        "ftol": 1e-12,
+        "eps": 1e-08,
+        "disp": True
+    }
+)
+
+print("\nOptimizer finished.\n")
+opt_price, opt_premium = float(result.x[0]), float(result.x[1])
+
+print(f"Optimal Portafolio_price: {opt_price:.6f}")
+print(f"Optimal Gross_premium: {opt_premium:.6f}")
+print(f"Max GDF_Profit: {-result.fun:.6%}")
+
+final_res = run_model(opt_price, opt_premium)
+
+print("\nFinal Metrics:")
+print("GDF Profit:", f"{final_res['GDF_Profit']:.6%}")
+print("ROI_6y:", f"{final_res['ROI_6y']:.2f}")
+print("ROI_Full:", f"{final_res['ROI_Full']:.2f}")
+print("Min Net Cash Flow:", f"{final_res['Net_Cash_Flow'].min():,.2f}")
+print("PCashPayment:", f"{final_res['PCashPayment']:,.2f}")
+print("PPP:", f"{final_res['PPP']:,.2f}")
+
+# ============================================
+# === INSERT REQUESTED FINAL DATAFRAME =======
+# ============================================
+
+df = final_res["df_combined"][[
+    "Years",
+    "Gross Revenue",
+    "Operating Costs",
+    "EBITDA",
+    "Payment",
+    "Net_Cash_Flow"
+]].copy()
+
+print("\n=== OPTIMIZATION CASHFLOW TABLE ===\n")
+pd.options.display.float_format = '${:,.2f}'.format
+display(df)
+
+
+
+# =======================
+# CELL 3 — Optimize Portafolio_price, Gross_premium, and maximize GDF_cost
+# =======================
+
+from scipy.optimize import minimize
+import numpy as np
+
+# Decision variable order: [Portafolio_price, Gross_premium, GDF_cost]
+bounds_cell3 = [(0.1, 10.0), (0.1, 10.0), (0.1, 10.0)]
+x0_cell3 = [1.5, 2.0, 1.2]   # initial guess: price, premium, GDF_cost
+
+# small epsilon for numerical stability
+_eps = 1e-8
+
+def _set_global_gdf_cost(gdf_val):
+    """Helper to set the global GDF_cost used inside run_model."""
+    global GDF_cost
+    GDF_cost = float(gdf_val)
+
+def objective_maximize_GDF_cost(x):
+    """
+    Minimize negative GDF_cost so scipy effectively maximizes it.
+    x = [Portafolio_price, Gross_premium, GDF_cost]
+    """
+    try:
+        _set_global_gdf_cost(x[2])
+        return -float(x[2])  # maximize GDF_cost
+    except Exception:
+        return 1e9
+
+# ---- Constraints rewritten to accept 3 variables ----
+def cons_roi6_3vars(x):
+    try:
+        price, premium = float(x[0]), float(x[1])
+        _set_global_gdf_cost(x[2])
+        res = run_model(price, premium)
+        return res["ROI_6y"] - 1.45 + _eps
+    except:
+        return -1e9
+
+def cons_roifull_3vars(x):
+    try:
+        price, premium = float(x[0]), float(x[1])
+        _set_global_gdf_cost(x[2])
+        res = run_model(price, premium)
+        return res["ROI_Full"] - 2.00 + _eps
+    except:
+        return -1e9
+
+def cons_cashflow_min_3vars(x):
+    try:
+        price, premium = float(x[0]), float(x[1])
+        _set_global_gdf_cost(x[2])
+        res = run_model(price, premium)
+        min_cf = float(res["Net_Cash_Flow"].min())
+        if not np.isfinite(min_cf):
+            return -1e9
+        return min_cf + _eps
+    except:
+        return -1e9
+
+# New constraint: GDF_Profit >= 0.3
+def cons_gdf_profit_min_3vars(x):
+    try:
+        price, premium = float(x[0]), float(x[1])
+        _set_global_gdf_cost(x[2])
+        res = run_model(price, premium)
+        return float(res["GDF_Profit"]) - 0.3 + _eps
+    except:
+        return -1e9
+
+constraints_cell3 = [
+    {"type": "ineq", "fun": cons_roi6_3vars},
+    {"type": "ineq", "fun": cons_roifull_3vars},
+    {"type": "ineq", "fun": cons_cashflow_min_3vars},
+    {"type": "ineq", "fun": cons_gdf_profit_min_3vars},
+]
+
+print("Starting CELL 3 optimization (maximizing GDF_cost)...")
+
+result_cell3 = minimize(
+    objective_maximize_GDF_cost,
+    x0_cell3,
+    method="SLSQP",
+    bounds=bounds_cell3,
+    constraints=constraints_cell3,
+    options={"maxiter": 1000, "ftol": 1e-12, "eps": 1e-8, "disp": True}
+)
+
+print("\nOptimizer finished.\n")
+if not result_cell3.success:
+    print("Warning:", result_cell3.message)
+
+opt_price, opt_premium, opt_gdf_cost = map(float, result_cell3.x)
+print(f"Optimal Portafolio_price: {opt_price:.6f}")
+print(f"Optimal Gross_premium: {opt_premium:.6f}")
+print(f"Optimal GDF_cost: {opt_gdf_cost:.6f}")
+
+# Re-run model with final values
+_set_global_gdf_cost(opt_gdf_cost)
+final = run_model(opt_price, opt_premium)
+
+print("\nFinal metrics for optimal solution:")
+print("GDF Profit:", f"{final['GDF_Profit']:.6%}")
+print("ROI_6y:", f"{final['ROI_6y']:.2f}")
+print("ROI_Full:", f"{final['ROI_Full']:.2f}")
+print("Min Net Cash Flow:", f"{final['Net_Cash_Flow'].min():,.2f}")
+print("PCashPayment:", f"{final['PCashPayment']:,.2f}")
+print("PPP:", f"{final['PPP']:,.2f}")
+
+# ======================
+# === ADD DATAFRAME ====
+# ======================
+
+df = final["df_combined"][[
+    "Years",
+    "Gross Revenue",
+    "Operating Costs",
+    "EBITDA",
+    "Payment",
+    "Net_Cash_Flow"
+]].copy()
+
+print("\n=== CELL 3 CASHFLOW TABLE ===\n")
+
+df_style = df.style.format({
+    "Gross Revenue": "${:,.2f}",
+    "Operating Costs": "${:,.2f}",
+    "EBITDA": "${:,.2f}",
+    "Payment": "${:,.2f}",
+    "Net_Cash_Flow": "${:,.2f}"
+})
+
+display(df_style)
+
+result_cell3
+
+
+import matplotlib.pyplot as plt
+
+# ===== PREP DATA =====
+df = final["df_combined"][[
+    "Years",
+    "Gross Revenue",
+    "EBITDA",
+    "Net_Cash_Flow"
+]].copy()
+
+years = df["Years"]
+gross = df["Gross Revenue"]
+ebitda = df["EBITDA"]
+ncf = df["Net_Cash_Flow"]
+
+# ===== PLOT =====
+fig, ax = plt.subplots(figsize=(16, 8))
+
+ax.plot(years, gross, linewidth=3, label="Gross Revenue")
+ax.plot(years, ebitda, linewidth=3, label="EBITDA")
+ax.plot(years, ncf, linewidth=3, label="Net Cash Flow")
+
+# Formatting
+ax.set_title("Gross Revenue, EBITDA, and Net Cash Flow (Actual Values)", fontsize=16)
+ax.set_xlabel("Years")
+ax.set_ylabel("Amount ($)")
+ax.set_xticks(years)
+ax.grid(True, linestyle="--", alpha=0.3)
+ax.legend(fontsize=12)
+
+plt.tight_layout()
+plt.show()
+
+
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+
+# ------------------------------
+# SETTINGS
+# ------------------------------
+gdf_cost_range = np.linspace(0.5, 2.0, 16)      # vertical axis
+escal_range    = np.linspace(0.00, 0.05, 16)    # horizontal axis
+
+results = np.zeros((len(gdf_cost_range), len(escal_range)))
+
+
+def run_full_optimization(gdf_cost, escalator):
+    """
+    Runs Cell 2 optimization fully each time, but with overridden:
+    - GDF_cost
+    - Escalator
+    """
+
+    # override external variables
+    globals()["GDF_cost"] = gdf_cost
+    globals()["Escalator"] = escalator
+
+    # --- run cell 2 optimization ---
+    result = minimize(
+        objective,
+        x0=[1.5, 2.0],
+        method="SLSQP",
+        bounds=bounds,
+        constraints=constraints,
+        options={"maxiter": 300, "ftol": 1e-12, "disp": False}
+    )
+
+    # after optimization, compute final model
+    price, premium = float(result.x[0]), float(result.x[1])
+    final = run_model(price, premium)
+
+    return final["GDF_Profit"] * 100     # RETURN PERCENT
+
+
+# ------------------------------
+# GRID EXECUTION
+# ------------------------------
+print("Running full grid...")
+
+for i, gc in enumerate(gdf_cost_range):
+    for j, esc in enumerate(escal_range):
+        print(f"GDF_cost={gc:.3f}, Esc={esc:.3f}")
+        results[i, j] = run_full_optimization(gc, esc)
+
+print("Grid completed.")
+
+# ------------------------------
+# HEATMAP
+# ------------------------------
+fig, ax = plt.subplots(figsize=(10, 6))
+im = ax.imshow(
+    results,
+    cmap="coolwarm",
+    aspect="auto",
+    origin="lower",
+    interpolation="nearest"
+)
+
+plt.colorbar(im, label="GDF Profit (%)")
+ax.set_title("Heatmap – Optimized GDF Profit (%)")
+
+ax.set_xticks(range(len(escal_range)))
+ax.set_xticklabels([f"{x:.3f}" for x in escal_range], rotation=45)
+
+ax.set_yticks(range(len(gdf_cost_range)))
+ax.set_yticklabels([f"{x:.3f}" for x in gdf_cost_range])
+
+ax.set_xlabel("Escalator")
+ax.set_ylabel("GDF Cost")
+
+plt.tight_layout()
+plt.show()
+
+
+
+import numpy as np
+import pandas as pd
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+from scipy.optimize import minimize
+
+# ------------------------------
+# 3D PARAMETER SWEEP - DISCRETE ESCALATOR STEPS
+# ------------------------------
+
+# Use your original variables directly from cell 1
+baseline_kwhrate = kWhrate  # from your original INPUT VARIABLES
+baseline_gdf_cost = GDF_cost  # from your original Key Variables
+
+# Original ranges (±20%)
+gdf_cost_range = np.linspace(baseline_gdf_cost * 0.8, baseline_gdf_cost * 1.2, 8)
+kwh_rate_range = np.linspace(baseline_kwhrate * 0.8, baseline_kwhrate * 1.2, 8)
+# Discrete 0.5% steps from 3% to 5.5%
+escal_range = np.array([0.03, 0.035, 0.04, 0.045, 0.05, 0.055])  # 3.0% to 5.5% in 0.5% steps
+
+# Storage for results
+results_3d = np.zeros((len(gdf_cost_range), len(escal_range), len(kwh_rate_range)))
+
+def run_optimization_with_kwh(gdf_cost, escalator, kwh_rate):
+    """
+    Run optimization with three parameters: GDF_cost, Escalator, kWhrate
+    """
+    try:
+        # Override global variables - use the same names as your original model
+        globals()["GDF_cost"] = gdf_cost
+        globals()["Escalator"] = escalator
+        globals()["kWhrate"] = kwh_rate
+
+        # Run optimization (from cell 2)
+        result = minimize(
+            objective,
+            x0=[1.5, 2.0],
+            method="SLSQP",
+            bounds=bounds,
+            constraints=constraints,
+            options={"maxiter": 100, "ftol": 1e-12, "disp": False}
+        )
+
+        if result.success:
+            price, premium = float(result.x[0]), float(result.x[1])
+            final = run_model(price, premium)
+            return final["GDF_Profit"] * 100  # Return as percentage
+        else:
+            return -999  # Optimization failed
+    
+    except Exception as e:
+        return -999  # Error case
+
+# ------------------------------
+# RUN 3D GRID
+# ------------------------------
+print("Starting 3D parameter sweep with discrete escalator steps...")
+print(f"GDF Cost range: {gdf_cost_range[0]:.3f} to {gdf_cost_range[-1]:.3f} (baseline: {baseline_gdf_cost})")
+print(f"kWh Rate range: ${kwh_rate_range[0]:.1f} to ${kwh_rate_range[-1]:.1f} (baseline: ${baseline_kwhrate})")
+print(f"Escalator range: {escal_range[0]:.3f} to {escal_range[-1]:.3f} (3.0% to 5.5% in 0.5% steps)")
+print(f"Escalator steps: {[f'{esc*100:.1f}%' for esc in escal_range]}")
+print(f"Target profit range: 30% to 35%")
+print(f"Total combinations: {len(gdf_cost_range)} x {len(escal_range)} x {len(kwh_rate_range)} = {len(gdf_cost_range) * len(escal_range) * len(kwh_rate_range)}")
+print()
+
+total_iterations = len(gdf_cost_range) * len(escal_range) * len(kwh_rate_range)
+current_iteration = 0
+
+# Now run the full grid
+print("Running full grid...")
+for i, gc in enumerate(gdf_cost_range):
+    print(f"GDF Cost layer {i+1}/{len(gdf_cost_range)}: {gc:.3f}")
+    for j, esc in enumerate(escal_range):
+        for k, kwh in enumerate(kwh_rate_range):
+            current_iteration += 1
+            results_3d[i, j, k] = run_optimization_with_kwh(gc, esc, kwh)
+            
+            if current_iteration % 20 == 0:
+                print(f"  Completed {current_iteration}/{total_iterations} ({(current_iteration/total_iterations)*100:.1f}%)")
+
+print("3D grid completed!")
+
+# ------------------------------
+# FIND 30-35% PROFIT COMBINATIONS WITH VARIED RECOMMENDATIONS
+# ------------------------------
+
+# Collect all combinations with profit between 30% and 35%
+target_combinations = []
+for i, gc in enumerate(gdf_cost_range):
+    for j, esc in enumerate(escal_range):
+        for k, kwh in enumerate(kwh_rate_range):
+            profit = results_3d[i, j, k]
+            if 30.0 <= profit <= 35.0:
+                gdf_pct_change = (gc - baseline_gdf_cost) / baseline_gdf_cost * 100
+                kwh_pct_change = (kwh - baseline_kwhrate) / baseline_kwhrate * 100
+                
+                target_combinations.append({
+                    'GDF_Cost': gc,
+                    'GDF_Cost_%_Change': gdf_pct_change,
+                    'Escalator': esc,
+                    'Escalator_%': esc * 100,  # Add percentage format
+                    'kWh_Rate': kwh,
+                    'kWh_Rate_%_Change': kwh_pct_change,
+                    'GDF_Profit_%': profit,
+                    'Distance_From_Baseline': abs(gdf_pct_change) + abs(kwh_pct_change)
+                })
+
+print(f"\n=== 30-35% PROFIT COMBINATIONS FOUND: {len(target_combinations)} ===")
+
+# Create VARIED top 10 recommendations with escalator diversity
+if len(target_combinations) >= 10:
+    # Ensure we get at least one from each escalator step
+    recommendations_by_escalator = {}
+    
+    for esc_val in escal_range:
+        esc_combinations = [r for r in target_combinations if r['Escalator'] == esc_val]
+        if esc_combinations:
+            # Pick the one with median GDF cost change for this escalator
+            esc_combinations.sort(key=lambda x: x['GDF_Cost_%_Change'])
+            if len(esc_combinations) > 1:
+                recommendations_by_escalator[esc_val] = esc_combinations[len(esc_combinations)//2]
+            else:
+                recommendations_by_escalator[esc_val] = esc_combinations[0]
+    
+    # Get the escalator-based recommendations
+    escalator_based = list(recommendations_by_escalator.values())
+    
+    # Fill remaining slots with diverse GDF cost changes
+    remaining_slots = 10 - len(escalator_based)
+    if remaining_slots > 0:
+        # Remove duplicates
+        existing_keys = set((r['GDF_Cost'], r['Escalator'], r['kWh_Rate']) for r in escalator_based)
+        remaining = [r for r in target_combinations if (r['GDF_Cost'], r['Escalator'], r['kWh_Rate']) not in existing_keys]
+        
+        # Pick diverse GDF cost changes
+        gdf_changes_sorted = sorted(remaining, key=lambda x: x['GDF_Cost_%_Change'])
+        # Get spread across the range
+        step = max(1, len(gdf_changes_sorted) // remaining_slots)
+        diverse_gdf = []
+        for i in range(remaining_slots):
+            idx = min(i * step, len(gdf_changes_sorted) - 1)
+            diverse_gdf.append(gdf_changes_sorted[idx])
+        
+        all_recommendations = escalator_based + diverse_gdf
+    else:
+        all_recommendations = escalator_based[:10]
+    
+    # Final sort by escalator, then GDF cost change
+    top_10_recommendations = sorted(all_recommendations[:10], 
+                                   key=lambda x: (x['Escalator'], x['GDF_Cost_%_Change']))
+    
+else:
+    top_10_recommendations = sorted(target_combinations, key=lambda x: x['Distance_From_Baseline'])[:10]
+
+# Display varied recommendations
+if top_10_recommendations:
+    recommendations_df = pd.DataFrame(top_10_recommendations)
+    recommendations_df = recommendations_df[[
+        'GDF_Cost', 'GDF_Cost_%_Change', 
+        'kWh_Rate', 'kWh_Rate_%_Change', 
+        'Escalator_%', 'GDF_Profit_%'
+    ]]
+
+    print("\n🎯 VARIED TOP 10 RECOMMENDATIONS (30-35% Profit):")
+    print("=" * 110)
+    print("Note: Selected to cover all escalator steps (3.0% to 5.5% in 0.5% increments)")
+    print("=" * 110)
+    
+    for i, rec in enumerate(top_10_recommendations, 1):
+        # Strategy labels based on GDF change
+        if abs(rec['GDF_Cost_%_Change']) <= 5:
+            strategy = "MINIMAL GDF"
+        elif rec['GDF_Cost_%_Change'] < -5:
+            strategy = "GDF DECREASE"
+        else:
+            strategy = "GDF INCREASE"
+            
+        print(f"{i:2d}. Esc: {rec['Escalator_%']:4.1f}% | {strategy:12} | "
+              f"GDF: {rec['GDF_Cost']:.3f} ({rec['GDF_Cost_%_Change']:+.1f}%) | "
+              f"kWh: ${rec['kWh_Rate']:.1f} ({rec['kWh_Rate_%_Change']:+.1f}%) | "
+              f"Profit: {rec['GDF_Profit_%']:.2f}%")
+
+    # Display as DataFrame with escalator-based coloring
+    print(f"\n📋 VARIED RECOMMENDATIONS TABLE:")
+    
+    def color_by_escalator(val):
+        escalator_val = val  # val is already Escalator_%
+        if escalator_val <= 3.5:
+            return 'background-color: #e6f3ff'  # Light blue for low escalator
+        elif escalator_val <= 4.5:
+            return 'background-color: #fff2e6'  # Light orange for medium escalator
+        else:
+            return 'background-color: #ffe6e6'  # Light red for high escalator
+    
+    styled_df = recommendations_df.style.format({
+        'GDF_Cost': '{:.3f}',
+        'GDF_Cost_%_Change': '{:+.1f}%',
+        'kWh_Rate': '${:.1f}',
+        'kWh_Rate_%_Change': '{:+.1f}%',
+        'Escalator_%': '{:.1f}%',
+        'GDF_Profit_%': '{:.2f}%'
+    }).applymap(color_by_escalator, subset=['Escalator_%'])
+    
+    display(styled_df)
+
+# ------------------------------
+# 3D VISUALIZATION WITH DISCRETE ESCALATOR STEPS
+# ------------------------------
+print("\n🔄 Creating 3D visualization with discrete escalator steps...")
+
+fig = plt.figure(figsize=(18, 6))
+
+# Plot 1: 3D Scatter with discrete escalator colors
+ax1 = fig.add_subplot(131, projection='3d')
+
+if target_combinations:
+    gdf_vals = [rec['GDF_Cost'] for rec in target_combinations]
+    esc_vals = [rec['Escalator'] for rec in target_combinations]
+    kwh_vals = [rec['kWh_Rate'] for rec in target_combinations]
+    esc_percentages = [rec['Escalator_%'] for rec in target_combinations]
+    
+    # Color by escalator percentage
+    scatter1 = ax1.scatter(esc_vals, gdf_vals, kwh_vals, 
+                         c=esc_percentages, cmap='viridis',
+                         s=40, alpha=0.7)
+    
+    # Highlight top 10 recommendations
+    if top_10_recommendations:
+        top_gdf = [rec['GDF_Cost'] for rec in top_10_recommendations]
+        top_esc = [rec['Escalator'] for rec in top_10_recommendations]
+        top_kwh = [rec['kWh_Rate'] for rec in top_10_recommendations]
+        ax1.scatter(top_esc, top_gdf, top_kwh, 
+                   c='red', s=150, marker='*', alpha=1.0, 
+                   label='Top 10 Recommendations')
+        ax1.legend()
+    
+    ax1.set_xlabel('Escalator Rate')
+    ax1.set_ylabel('GDF Cost')
+    ax1.set_zlabel('kWh Rate ($)')
+    ax1.set_title('All 30-35% Combinations\n(Color = Escalator %)')
+    cbar1 = fig.colorbar(scatter1, ax=ax1, shrink=0.6)
+    cbar1.set_label('Escalator %')
+
+# Plot 2: GDF Cost vs Profit colored by escalator
+ax2 = fig.add_subplot(132)
+
+if target_combinations:
+    scatter2 = ax2.scatter([rec['GDF_Cost_%_Change'] for rec in target_combinations],
+                          [rec['GDF_Profit_%'] for rec in target_combinations],
+                          c=[rec['Escalator_%'] for rec in target_combinations],
+                          cmap='viridis', alpha=0.6, s=40)
+    
+    # Highlight top 10
+    if top_10_recommendations:
+        ax2.scatter([rec['GDF_Cost_%_Change'] for rec in top_10_recommendations],
+                   [rec['GDF_Profit_%'] for rec in top_10_recommendations],
+                   c='red', s=100, marker='*', label='Top 10')
+    
+    ax2.axhline(y=30, color='red', linestyle='--', alpha=0.7)
+    ax2.axhline(y=35, color='blue', linestyle='--', alpha=0.7)
+    ax2.axvline(x=0, color='black', linestyle='-', alpha=0.5)
+    
+    ax2.set_xlabel('GDF Cost % Change')
+    ax2.set_ylabel('GDF Profit (%)')
+    ax2.set_title('GDF Cost Change vs Profit\n(Color = Escalator %)')
+    ax2.legend()
+    ax2.grid(True, alpha=0.3)
+    cbar2 = fig.colorbar(scatter2, ax=ax2, shrink=0.8)
+    cbar2.set_label('Escalator %')
+
+# Plot 3: Escalator distribution in top 10
+ax3 = fig.add_subplot(133)
+
+if top_10_recommendations:
+    escalators_top10 = [rec['Escalator_%'] for rec in top_10_recommendations]
+    gdf_changes_top10 = [rec['GDF_Cost_%_Change'] for rec in top_10_recommendations]
+    
+    # Create bar plot showing escalator distribution
+    unique_escalators = sorted(set(escalators_top10))
+    escalator_counts = [escalators_top10.count(esc) for esc in unique_escalators]
+    
+    bars = ax3.bar([f'{esc:.1f}%' for esc in unique_escalators], escalator_counts, 
+                   color='lightblue', alpha=0.7, edgecolor='black')
+    
+    ax3.set_xlabel('Escalator Rate')
+    ax3.set_ylabel('Number of Recommendations')
+    ax3.set_title('Escalator Distribution in Top 10')
+    
+    # Add count labels on bars
+    for bar, count in zip(bars, escalator_counts):
+        height = bar.get_height()
+        ax3.text(bar.get_x() + bar.get_width()/2., height + 0.1,
+                f'{count}', ha='center', va='bottom', fontweight='bold')
+
+plt.tight_layout()
+print("🖼️  Displaying 3D plots with discrete escalator steps...")
+plt.show()
+
+# ------------------------------
+# ESCALATOR COVERAGE ANALYSIS
+# ------------------------------
+print(f"\n📊 ESCALATOR COVERAGE ANALYSIS:")
+print(f"Available escalator steps: {[f'{esc*100:.1f}%' for esc in escal_range]}")
+print(f"Total combinations in 30-35% range: {len(target_combinations)}")
+
+if top_10_recommendations:
+    covered_escalators = set(rec['Escalator_%'] for rec in top_10_recommendations)
+    all_escalators = set(esc * 100 for esc in escal_range)
+    missing_escalators = all_escalators - covered_escalators
+    
+    print(f"Escalators covered in top 10: {len(covered_escalators)}/{len(all_escalators)}")
+    print(f"Covered escalators: {sorted(covered_escalators)}")
+    if missing_escalators:
+        print(f"Missing escalators: {sorted(missing_escalators)}")
+    else:
+        print("✅ All escalator steps are represented in top 10!")
+
+print(f"\n✅ Analysis complete with discrete 0.5% escalator steps!")
